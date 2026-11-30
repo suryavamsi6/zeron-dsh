@@ -395,6 +395,113 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A turn is past when the transcript holds its row and that row is no longer
+/// streaming. The presence test this replaces called a live turn past as soon as
+/// any newer row (a steer's own user row) became the transcript tail, so a Stop
+/// queued before that row landed was superseded instead of stopping the turn.
+/// A row with no status is a legacy write and reads past, exactly as before.
+fn turn_is_past(messages: &[std::sync::Arc<SessionMessageEntry>], turn_id: &str) -> bool {
+    messages
+        .iter()
+        .any(|entry| entry.id == turn_id && entry.status != Some(MessageStatus::Streaming))
+}
+
+#[cfg(test)]
+mod turn_is_past_tests {
+    use super::*;
+
+    fn transcript_row(
+        id: &str,
+        role: MessageRole,
+        status: Option<MessageStatus>,
+    ) -> std::sync::Arc<SessionMessageEntry> {
+        std::sync::Arc::new(SessionMessageEntry {
+            id: id.into(),
+            role,
+            parts: Vec::new(),
+            created_at: 0,
+            device_id: "device-test".into(),
+            status,
+            continuation_of: None,
+            duration_ms: None,
+        })
+    }
+
+    fn stop_for(turn_id: &str) -> SessionCommandEntry {
+        SessionCommandEntry {
+            id: "stop-test".into(),
+            payload: SessionCommandPayload::Interrupt {},
+            issued_by: "device-test".into(),
+            issued_at: 1_000,
+            based_on: Some(CommandBasedOn {
+                turn_id: Some(turn_id.into()),
+                frontier: None,
+            }),
+            expires_at: Some(10_000),
+            status: SessionCommandStatus::Pending,
+            resolution: None,
+        }
+    }
+
+    fn disposition_with_target_status(status: Option<MessageStatus>) -> CommandDisposition {
+        let messages = vec![
+            transcript_row("m-target", MessageRole::Assistant, status),
+            transcript_row("m-steer", MessageRole::User, None),
+        ];
+        let stop = stop_for("m-target");
+        let commands = vec![stop.clone()];
+        let is_processed = |_: &str| false;
+        let is_past = |turn_id: &str| turn_is_past(&messages, turn_id);
+        let context = EvaluationContext {
+            is_processed: &is_processed,
+            now_ms: 2_000,
+            entries: &commands,
+            current_turn_id: Some("m-steer"),
+            turn_is_past: &is_past,
+        };
+        evaluate_command(&stop, &context)
+    }
+
+    #[test]
+    fn only_a_settled_transcript_row_is_past() {
+        for (status, expected) in [
+            (Some(MessageStatus::Streaming), false),
+            (Some(MessageStatus::Complete), true),
+            (Some(MessageStatus::Aborted), true),
+            (None, true),
+        ] {
+            let messages = vec![transcript_row("row", MessageRole::Assistant, status)];
+            assert_eq!(turn_is_past(&messages, "row"), expected, "status {status:?}");
+        }
+    }
+
+    #[test]
+    fn a_row_not_yet_in_the_transcript_is_not_past() {
+        let messages = vec![transcript_row(
+            "row",
+            MessageRole::Assistant,
+            Some(MessageStatus::Complete),
+        )];
+        assert!(!turn_is_past(&messages, "missing"));
+    }
+
+    #[test]
+    fn a_stop_naming_a_streaming_turn_executes_when_a_steer_row_is_the_tail() {
+        assert_eq!(
+            disposition_with_target_status(Some(MessageStatus::Streaming)),
+            CommandDisposition::Execute
+        );
+    }
+
+    #[test]
+    fn a_stop_naming_a_finished_turn_stays_superseded_when_a_steer_row_is_the_tail() {
+        assert_eq!(
+            disposition_with_target_status(Some(MessageStatus::Complete)),
+            CommandDisposition::Superseded
+        );
+    }
+}
+
 /// The queued-attachment transfers a command's `pending://` refs imply —
 /// shared by the retry escort and the retry re-issue.
 fn command_transfers(entry: &SessionCommandEntry) -> Vec<crate::uploads::AttachmentTransfer> {
@@ -5462,8 +5569,10 @@ impl DocHost {
     /// had dispatched: with no turn yet it did nothing and the turn then ran
     /// in full; mid-turn, the earlier steer landed after the Stop and read as
     /// the user's next message, re-running in the fresh runtime. Wait for
-    /// earlier prompts to dispatch (milliseconds) — bounded short while a
-    /// turn is in flight, so a provider wedged on backpressure still stops.
+    /// earlier prompts to dispatch: the Stop must not run ahead of an earlier
+    /// prompt's dispatch, and the bound keeps a stalled dispatch from holding
+    /// a Stop forever — short while a turn is in flight, so a provider wedged
+    /// on backpressure still stops.
     async fn await_earlier_prompts(
         &self,
         sessions: &SessionsEngine,
@@ -6117,7 +6226,7 @@ impl DocHost {
         let commands = handle.doc.read_commands()?;
         let messages = handle.doc.read_entries_shared().unwrap_or_default();
         let current_turn_id = messages.last().map(|m| m.id.clone());
-        let turn_is_past = |turn_id: &str| messages.iter().any(|m| m.id == turn_id);
+        let is_past = |turn_id: &str| turn_is_past(&messages, turn_id);
         let is_processed = |id: &str| self.inner.store.is_processed(id).unwrap_or(false);
         let disposition = evaluate_command(
             &entry,
@@ -6126,7 +6235,7 @@ impl DocHost {
                 now_ms: now_ms(),
                 entries: &commands,
                 current_turn_id: current_turn_id.as_deref(),
-                turn_is_past: &turn_is_past,
+                turn_is_past: &is_past,
             },
         );
         if matches!(disposition, CommandDisposition::Skip) {
@@ -6496,7 +6605,7 @@ impl DocHost {
             };
             let messages = handle.doc.read_entries_shared().unwrap_or_default();
             let current_turn_id = messages.last().map(|m| m.id.clone());
-            let turn_is_past = |turn_id: &str| messages.iter().any(|m| m.id == turn_id);
+            let is_past = |turn_id: &str| turn_is_past(&messages, turn_id);
             let disposition = evaluate_command(
                 &entry,
                 &EvaluationContext {
@@ -6504,7 +6613,7 @@ impl DocHost {
                     now_ms: now_ms(),
                     entries: &commands,
                     current_turn_id: current_turn_id.as_deref(),
-                    turn_is_past: &turn_is_past,
+                    turn_is_past: &is_past,
                 },
             );
             // Queued-attachment gate (BEFORE the processed mark — a deferred
