@@ -18,7 +18,10 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use tokio::sync::mpsc;
 
-use zeron_doc::{MessageStatus, SessionCommandPayload};
+use zeron_doc::{
+    CommandBasedOn, MessageRole, MessageStatus, SessionCommandEntry, SessionCommandPayload,
+    SessionCommandStatus,
+};
 use zeron_engine::{EngineCore, HarnessRegistry};
 use zeron_harness::{Harness, HarnessError, RunControls, TurnControl};
 use zeron_proto::{
@@ -169,6 +172,12 @@ impl Harness for ProcessHarness {
                         let Some(steer) = steer else { return };
                         if steer.prompt.contains("vanish") {
                             return;
+                        }
+                        if steer.prompt.contains("crafted") {
+                            // Hold the steer boundary for a moment: the crafted
+                            // Stop test needs the live turn's row to still be
+                            // streaming when its Stop is queued and evaluated.
+                            tokio::time::sleep(Duration::from_millis(300)).await;
                         }
                         if let Some(config) = &steer.config {
                             ledger.reconfigured.lock().unwrap().push(config.model.clone());
@@ -980,6 +989,100 @@ async fn a_steer_sent_before_stop_is_cancelled_with_it() {
         "nothing re-ran"
     );
     assert_eq!(status(&rig.core), Some(SessionStatus::Idle));
+    rig.core.sessions.shutdown().await;
+}
+
+/// A person sends a steer and stops at once. The Stop was queued while the
+/// running turn's streaming row was the transcript tail; by the time the drain
+/// evaluates it the steer's own user row is the tail. That ordering is the race
+/// in `a_steer_sent_before_stop_is_cancelled_with_it`; here it is crafted so
+/// the Stop is evaluated only after the steer row exists, with the `based_on`
+/// row it was stamped with still the live turn's. It must still stop the turn.
+#[tokio::test]
+async fn a_stop_stamped_on_a_streaming_turn_is_not_superseded_by_a_steer_row() {
+    let rig = rig();
+    rig.core
+        .sessions
+        .dispatch(CHAT, HarnessId::Mock, request("hold: working"), None)
+        .await
+        .unwrap();
+    wait_for(
+        || rig.ledger.prompts.lock().unwrap().len() == 1,
+        "the agent to be running the turn",
+    )
+    .await;
+    let handle = rig.core.doc_host.open(CHAT).unwrap();
+    let mut live_row = None;
+    wait_for(
+        || {
+            live_row = handle
+                .doc()
+                .read_entries_shared()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|entry| {
+                    entry.role == MessageRole::Assistant
+                        && entry.status == Some(MessageStatus::Streaming)
+                })
+                .map(|entry| entry.id.clone());
+            live_row.is_some()
+        },
+        "the turn's streaming row",
+    )
+    .await;
+    let live_row = live_row.expect("the streaming row was found");
+    rig.core
+        .doc_host
+        .queue_command(
+            CHAT,
+            SessionCommandPayload::Run {
+                request: request("hold: crafted steer"),
+                message_id: "m-steer".into(),
+            },
+        )
+        .unwrap();
+    wait_for(
+        || {
+            handle
+                .doc()
+                .read_entries_shared()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.id == "m-steer")
+        },
+        "the steer row",
+    )
+    .await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    handle
+        .doc()
+        .queue_command(&SessionCommandEntry {
+            id: "stop-before-steer".into(),
+            payload: SessionCommandPayload::Interrupt {},
+            issued_by: "device-test".into(),
+            issued_at: now,
+            based_on: Some(CommandBasedOn {
+                turn_id: Some(live_row),
+                frontier: None,
+            }),
+            expires_at: Some(now + 300_000),
+            status: SessionCommandStatus::Pending,
+            resolution: None,
+        })
+        .unwrap();
+    wait_for(
+        || {
+            rig.ledger.kills.load(Ordering::SeqCst) == 1
+                && status(&rig.core) == Some(SessionStatus::Idle)
+        },
+        "the stop to settle",
+    )
+    .await;
+    assert_eq!(rig.ledger.spawns.load(Ordering::SeqCst), 1, "nothing re-ran");
     rig.core.sessions.shutdown().await;
 }
 
